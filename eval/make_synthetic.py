@@ -6,7 +6,8 @@ category, then expanded with seeded bank-style noise (store numbers, city and
 province suffixes, reference codes). Rows are normalized and deduplicated with
 the app's own normalize(), so keys look like those the cascade really sees.
 
-    python -m eval.make_synthetic
+    python -m eval.make_synthetic            # base set -> synthetic_labels.csv
+    python -m eval.make_synthetic --local    # Montreal / South Shore set -> synthetic_local.csv
 """
 
 import random
@@ -109,7 +110,7 @@ MERCHANTS: dict[str, list[str]] = {
 CITIES = ["MONTREAL", "LAVAL", "QUEBEC", "LONGUEUIL", "GATINEAU", "SHERBROOKE", "BROSSARD", "MONT-TREMBLANT"]
 
 
-def decorate(name: str, rng: random.Random) -> str:
+def decorate(name: str, rng: random.Random, cities: list[str] = CITIES) -> str:
     """Produce a bank-statement style variant of a merchant name."""
     parts = [name]
     style = rng.random()
@@ -120,23 +121,29 @@ def decorate(name: str, rng: random.Random) -> str:
     elif style < 0.6:
         parts[0] = f"ACHAT {name}"
     if rng.random() < 0.8:
-        parts.append(rng.choice(CITIES))
+        parts.append(rng.choice(cities))
         parts.append("QC")
     return " ".join(parts)
 
 
-def build(seed: int = SEED) -> pd.DataFrame:
+def build(
+    seed: int = SEED,
+    merchants: dict[str, list[str]] | None = None,
+    cities: list[str] = CITIES,
+    exclude: set[str] = frozenset(),
+) -> pd.DataFrame:
     rng = random.Random(seed)
     rows: dict[str, tuple[str, str]] = {}
     counts: dict[str, int] = {}
-    for category, names in MERCHANTS.items():
+    for category, names in (merchants or MERCHANTS).items():
         for name in names:
             for _ in range(rng.randint(1, 4)):
-                description = decorate(name, rng)
+                description = decorate(name, rng, cities)
                 key = normalize(description)
-                if key and key not in rows:
+                if key and key not in rows and key not in exclude:
                     rows[key] = (category, description)
-                counts[key] = counts.get(key, 0) + 1
+                if key and key not in exclude:
+                    counts[key] = counts.get(key, 0) + 1
     data = [
         {"merchant_key": k, "category": c, "occurrences": counts[k], "example_description": d}
         for k, (c, d) in rows.items()
@@ -144,8 +151,126 @@ def build(seed: int = SEED) -> pd.DataFrame:
     return pd.DataFrame(data).sample(frac=1, random_state=seed).reset_index(drop=True)
 
 
+# --- Local set: Montreal and South Shore (Rive-Sud) --------------------------
+# Additional merchants, written as names a statement would show, for places a
+# Montreal / South Shore household really spends. Names only; the city suffix is
+# random noise and implies nothing about where a given branch exists.
+
+LOCAL_OUT = Path(__file__).resolve().parent / "synthetic_local.csv"
+LOCAL_SEED = 11
+
+LOCAL_CITIES = [
+    "MONTREAL", "LONGUEUIL", "BROSSARD", "SAINT-LAMBERT", "GREENFIELD PARK", "SAINT-HUBERT", "LA PRAIRIE",
+    "CANDIAC", "SAINT-BRUNO", "BOUCHERVILLE", "CHAMBLY", "SAINTE-JULIE", "LASALLE", "VERDUN", "OUTREMONT", "LAVAL",
+]
+
+LOCAL_MERCHANTS: dict[str, list[str]] = {
+    "Épicerie": [
+        "MARCHE ADONIS", "INTERMARCHE", "MARCHE MAISONNEUVE", "FROMAGERIE HAMEL", "PREMIERE MOISSON",
+        "BOUCHERIE LAFLEUR", "MARCHE 440", "IGA EXTRA", "SUPER C LONGUEUIL", "MAXI & CIE", "METRO PLUS GAGNON",
+        "PROVIGO CLUB ENTREPOT", "EPICERIE MILANO", "LA MAISON DU RIZ", "MARCHE PUBLIC LONGUEUIL", "VOYAGEUR SUPERMARCHE",
+        "COUCHE-TARD EPICERIE", "DEPANNEUR SAINT-HUBERT", "BOULANGERIE ARTISAN", "POISSONNERIE DU PORT",
+        "BOUCHERIE ST-LAMBERT", "FRUITS ET LEGUMES BROSSARD", "MARCHE KIM PHAT", "ROTISSERIE ROMADOS",
+        "FERME QUINN", "PATISSERIE DE LA RIVE-SUD", "MARCHE RICHELIEU", "EPICERIE LA PRAIRIE",
+    ],
+    "Restaurant": [
+        "MIKES RESTAURANT", "SCORES RESTAURANT", "NORMANDIN", "PACINI", "EGGSPECTATION", "CAFE VAN HOUTTE",
+        "BAGEL ST-VIATEUR", "FAIRMOUNT BAGEL", "FRITE ALORS", "DIC ANNS", "BOUSTAN", "LA CAGE BRASSERIE SPORTIVE",
+        "CAFE DEPOT", "BRIOCHE DOREE", "LA BELLE ET LA BOEUF", "RESTAURANT KOUZINA", "SUSHI TAXI", "ZIBO SUSHI",
+        "POULET ROUGE", "BIG ROCK BRASSERIE", "RESTAURANT LE BISTRO DU PORT", "CHEZ LUCIEN", "TIM HORTONS BROSSARD",
+        "CANTINE FRITES LONGUEUIL", "BRASSERIE ARTISANALE SAINT-LAMBERT", "PIZZERIA MAMMA", "THAI EXPRESS",
+        "MANGO SMOOTHIE", "PHO VIETNAM", "BAR LAITIER GLACES", "CREPERIE BRETONNE", "CAFE OLIVE ET GOURMANDO",
+    ],
+    "Achats": [
+        "QUARTIER DIX30 BOUTIQUE", "PLACE LONGUEUIL", "CARREFOUR DE LA RIVE-SUD", "PROMENADES SAINT-BRUNO",
+        "SIMONS", "ARCHAMBAULT", "BRAULT ET MARTINEAU", "TANGUAY", "BUREAU EN GROS", "PET VALU", "REITMANS",
+        "ADDITION ELLE", "LA SOURCE", "SPORT CHEK", "DECATHLON", "WINNERS HOMESENSE", "MICHAELS", "PARTY CITY",
+        "GAME STOP", "TOYS R US BRICK", "BOUTIQUE FRANCOISE", "LES ENTREPRISES DE LA RIVE-SUD", "CANADIAN TIRE LONGUEUIL",
+        "COSTCO BROSSARD", "WALMART LONGUEUIL", "GIANT TIGER", "LE CHATEAU", "BLEU MARIN", "JEAN-CLAUDE BOUTIQUE",
+        "SEPHORA", "LA MAISON SIMONS", "STRUCTUBE",
+    ],
+    "Transport": [
+        "REM RESEAU EXPRESS METROPOLITAIN", "RTL LONGUEUIL TITRE", "RTL CARTE OPUS", "EXO RIVE-SUD", "PEAGE PONT A25",
+        "STATIONNEMENT LONGUEUIL", "STATIONNEMENT DIX30", "STATION-SERVICE SONIC", "HARNOIS ENERGIES", "CREVIER ESSENCE",
+        "ULTRAMAR BROSSARD", "ESSO LONGUEUIL", "SHELL SAINT-HUBERT", "PETRO-CANADA BOUCHERVILLE", "GARAGE SAINT-LAMBERT",
+        "LAVE-AUTO EXPRESS", "CARROSSERIE RIVE-SUD", "UBER LONGUEUIL", "TAXI DIAMOND", "BIXI MONTREAL ABONNEMENT",
+        "SAAQ RENOUVELLEMENT PERMIS", "MIDAS BROSSARD", "KAL TIRE", "MONRO MUFFLER", "STATIONNEMENT HOPITAL",
+        "COOP TAXI LONGUEUIL", "VIA RAIL MONTREAL", "BUS INTERURBAIN ORLEANS",
+    ],
+    "Logement": [
+        "LOYER MENSUEL", "PAIEMENT LOYER PROPRIETAIRE", "HYPOTHEQUE BANQUE NATIONALE", "HYPOTHEQUE DESJARDINS RIVE-SUD",
+        "TAXES MUNICIPALES VILLE DE LONGUEUIL", "TAXES MUNICIPALES VILLE DE BROSSARD", "TAXES FONCIERES SAINT-LAMBERT",
+        "ASSURANCE HABITATION BELAIR", "ASSURANCE HABITATION LA CAPITALE", "ASSURANCE LOCATAIRE INTACT",
+        "FRAIS DE COPROPRIETE", "SYNDICAT DE COPROPRIETE BROSSARD", "RENO-DEPOT LONGUEUIL", "BMR RIVE-SUD",
+        "HOME DEPOT BROSSARD", "RONA SAINT-HUBERT", "QUINCAILLERIE SAINT-LAMBERT", "PLOMBIER RIVE-SUD",
+        "ELECTRICIEN MONTEREGIE", "DEMENAGEMENT MONTREAL", "ENTRETIEN PELOUSE", "DEBLAIEMENT NEIGE",
+        "TOITURE ET ISOLATION", "SERRURIER SAINT-HUBERT",
+    ],
+    "Services publics": [
+        "HYDRO-QUEBEC FACTURE", "ENERGIR", "VIDEOTRON INTERNET", "VIDEOTRON MOBILE", "BELL MOBILITE FACTURE",
+        "BELL INTERNET", "ROGERS WIRELESS", "TELUS MOBILITE FACTURE", "FIDO", "KOODO MOBILE", "FIZZ", "VIRGIN MOBILE",
+        "VILLE DE LONGUEUIL EAU", "VILLE DE BROSSARD EAU", "COGECO CONNEXION", "EBOX", "ACANAC", "SOGETEL",
+        "PUBLIC MOBILE FACTURE", "LUCKY MOBILE", "TELUS MAISON", "ENERGIR CHAUFFAGE", "VIDEOTRON TELE",
+        "CHATR", "LINK TELECOM",
+    ],
+    "Santé": [
+        "JEAN COUTU BROSSARD", "UNIPRIX LONGUEUIL", "FAMILIPRIX SAINT-LAMBERT", "PHARMAPRIX", "PHARMACIE BRUNET",
+        "PROXIM PHARMACIE", "HOPITAL CHARLES-LE MOYNE", "HOPITAL PIERRE-BOUCHER", "CLINIQUE MEDICALE LONGUEUIL",
+        "CLINIQUE DENTAIRE BROSSARD", "CLINIQUE OPTOMETRIE RIVE-SUD", "PHYSIOTHERAPIE LONGUEUIL", "CHIROPRATICIEN SAINT-LAMBERT",
+        "OSTEOPATHE BROSSARD", "CENTRE DE SANTE MONTEREGIE", "LABORATOIRE OPTILAB", "CLINIQUE PEDIATRIQUE", "CLSC LONGUEUIL",
+        "PSYCHOLOGUE MONTEREGIE", "MASSOTHERAPEUTE", "CLINIQUE VETERINAIRE SANTE", "PHARMACIE AFFILIEE", "OPTICIEN LAFONTAINE",
+        "CHUM HOPITAL", "HOPITAL STE-JUSTINE",
+    ],
+    "Loisirs": [
+        "CINEMA GUZZO", "CINEMA DU PARC", "CINEPLEX QUARTIER DIX30", "CINEMA BANQUE SCOTIA", "PARC SAFARI", "PARC NATIONAL MONT-SAINT-BRUNO",
+        "CENTRE BELL", "STADE OLYMPIQUE", "PLANETARIUM RIO TINTO ALCAN", "BIODOME", "JARDIN BOTANIQUE", "LA RONDE",
+        "AQUADOME", "ENERGIE CARDIO", "NAUTILUS PLUS", "YMCA LONGUEUIL", "CENTRE AQUATIQUE LONGUEUIL", "ARENA BROSSARD",
+        "CLUB DE GOLF BOUCHERVILLE", "BOWLING LONGUEUIL", "VERTIGO ESCALADE", "TRAMPOLINE PARK", "ARCHIVE MUSEE POINTE-A-CALLIERE",
+        "FESTIVAL DE JAZZ", "CASINO MONTREAL", "SPORTS EXPERTS", "ESCAPE GAME MONTREAL", "TICKETMASTER MONTREAL",
+        "ECOLE DE NATATION", "CLUB SOCIAL BROSSARD",
+    ],
+    "Abonnements": [
+        "NETFLIX", "SPOTIFY PREMIUM", "DISNEY+", "CRAVE TV", "APPLE MUSIC", "ICLOUD+", "GOOGLE YOUTUBE PREMIUM", "AMAZON PRIME VIDEO",
+        "AUDIBLE ABONNEMENT", "LE DEVOIR", "LA PRESSE", "RADIO-CANADA TOU.TV EXTRA", "NOOVO", "ICI TOU.TV", "MICROSOFT 365 PERSONAL",
+        "DROPBOX PLUS", "ADOBE", "CHATGPT PLUS", "GITHUB COPILOT", "NORDVPN", "PLAYSTATION PLUS", "XBOX LIVE", "NINTENDO ONLINE",
+        "MEMBERSHIP COSTCO", "CAA ABONNEMENT", "ABONNEMENT BIXI", "ZWIFT", "STRAVA",
+    ],
+    "Revenu": [
+        "PAIE DEPOT DIRECT", "DEPOT SALAIRE EMPLOYEUR", "PAIE CISSS MONTEREGIE", "PAIE CSSDM", "PAIE VILLE DE LONGUEUIL",
+        "PAIE UNIVERSITE DE MONTREAL", "PAIE MCGILL", "PAIE CEGEP", "PAIE COMMISSION SCOLAIRE", "REMBOURSEMENT IMPOT QUEBEC",
+        "REMBOURSEMENT IMPOT CANADA", "ALLOCATION CANADIENNE POUR ENFANTS", "ALLOCATION FAMILIALE QUEBEC", "PRESTATION ASSURANCE EMPLOI",
+        "PRESTATION RQAP", "CREDIT TPS TVQ", "DEPOT BOURSE ETUDES", "DEPOT REMBOURSEMENT EMPLOYEUR", "INTERET EPARGNE",
+        "DIVIDENDE", "PAIE TRAVAILLEUR AUTONOME", "DEPOT CLIENT HONORAIRES", "REMBOURSEMENT ASSURANCE SANTE", "PRIME RENDEMENT",
+    ],
+    "Transfert": [
+        "VIREMENT INTERAC", "VIREMENT INTERAC ENVOYE", "VIREMENT INTERAC RECU", "TRANSFERT EPARGNE", "TRANSFERT CELI",
+        "TRANSFERT REER", "TRANSFERT CELIAPP", "PAIEMENT VISA DESJARDINS", "PAIEMENT MASTERCARD", "PAIEMENT CARTE CREDIT",
+        "PAIEMENT MARGE DE CREDIT", "PAIEMENT AMERICAN EXPRESS", "VIREMENT ENTRE COMPTES", "RETRAIT GUICHET AUTOMATIQUE",
+        "RETRAIT ATM", "VIREMENT WISE", "PAIEMENT PRET AUTO", "PAIEMENT PRET ETUDIANT", "TRANSFERT COMPTE JOINT",
+        "VIREMENT PROGRAMME EPARGNE",
+    ],
+    "Autre": [
+        "FRAIS MENSUELS COMPTE", "FRAIS DE SERVICE", "FRAIS INTERAC", "FRAIS DE DECOUVERT", "DON CROIX-ROUGE", "DON LA GUIGNOLEE",
+        "DON FONDATION", "POSTES CANADA", "PUROLATOR", "SERVICE CANADA", "NOTAIRE", "AVOCAT HONORAIRES", "COMPTABLE IMPOTS",
+        "COTISATION ORDRE", "AMENDE STATIONNEMENT", "GARDERIE CPE", "ECOLE FRAIS SCOLAIRES", "FLEURISTE", "PRESSING NETTOYEUR",
+        "PHOTOGRAPHE", "ANIMALERIE", "VETERINAIRE", "CORDONNIER", "COUTURIERE", "BIBLIOTHEQUE AMENDE",
+    ],
+}
+
+
+def build_local() -> pd.DataFrame:
+    """The local set, minus any key already in the base synthetic set."""
+    base_keys = set(build()["merchant_key"])
+    return build(LOCAL_SEED, LOCAL_MERCHANTS, LOCAL_CITIES, exclude=base_keys)
+
+
 if __name__ == "__main__":
-    df = build()
-    df.to_csv(OUT, index=False, encoding="utf-8-sig")
-    print(f"Wrote {OUT} — {len(df)} merchant keys")
+    import sys
+
+    if "--local" in sys.argv:
+        df, out = build_local(), LOCAL_OUT
+    else:
+        df, out = build(), OUT
+    df.to_csv(out, index=False, encoding="utf-8-sig")
+    print(f"Wrote {out} — {len(df)} merchant keys")
     print(df["category"].value_counts().to_string())

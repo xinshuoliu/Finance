@@ -10,6 +10,10 @@ Two modes:
         Run the labelled set through every configuration on a fixed, seeded
         train/test split and rewrite the results table in README.md.
 
+    python -m eval.run_eval --classifier [--extra-train a.csv b.csv]
+        Also fine-tune the local DistilBERT classifier on the train split (plus
+        any extra labelled CSVs, minus test merchants) and add it to the table.
+
 Every configuration starts from an empty cache and its own rule store, so the
 numbers are not contaminated by earlier runs or by the app's own state.
 """
@@ -26,6 +30,7 @@ from pathlib import Path
 import pandas as pd
 
 import ai.llm_log as llm_log
+from ai.classifier import CLASSIFIER_THRESHOLD, MerchantClassifier, ml_available
 from ai.categorize import categorize_keys, record_user_correction
 from ai.cache import MerchantCache
 from ai.config import CATEGORIES, MODEL_CATEGORIZER, MODEL_NARRATIVE, ai_available
@@ -43,6 +48,9 @@ TEST_SIZE = 100
 
 START_MARKER = "<!-- EVAL_START -->"
 END_MARKER = "<!-- EVAL_END -->"
+# Runs on the generated set are written to their own block, so they never overwrite real results
+SYNTH_START_MARKER = "<!-- EVAL_SYNTHETIC_START -->"
+SYNTH_END_MARKER = "<!-- EVAL_SYNTHETIC_END -->"
 
 LABEL_COLUMNS = ["merchant_key", "category", "occurrences", "example_description"]
 
@@ -176,6 +184,19 @@ class ConfigResult:
         return statistics.median(self.latencies_ms) if self.latencies_ms else None
 
 
+class _TimedClassifier:
+    """Wraps a classifier to record its per-merchant inference time."""
+
+    def __init__(self, inner: MerchantClassifier) -> None:
+        self.inner = inner
+        self.ms_per_key: list[float] = []
+
+    def predict(self, keys: list[str]) -> list[tuple[str, float]]:
+        predictions, per_key_ms = self.inner.timed_predict(keys)
+        self.ms_per_key.append(per_key_ms)
+        return predictions
+
+
 def _log_offset() -> int:
     path = llm_log.API_LOG_FILE
     return path.stat().st_size if path.exists() else 0
@@ -236,9 +257,12 @@ def run_config(
     client=None,
     simulate_corrections: bool = False,
     seed: int = SEED,
+    classifier: MerchantClassifier | None = None,
+    classifier_threshold: float = CLASSIFIER_THRESHOLD,
 ) -> ConfigResult:
     """Run one configuration over the held-out set and measure it."""
     result = ConfigResult(name=name)
+    timed = _TimedClassifier(classifier) if classifier is not None else None
     cache, rules = _fresh_stores(train)
     truth = dict(zip(test["merchant_key"], test["category"]))
     occurrences = dict(zip(test["merchant_key"], test["occurrences"]))
@@ -252,7 +276,10 @@ def run_config(
         random.Random(seed + 1).shuffle(month1)
         month1 = month1[: max(1, len(month1) // 2)]
 
-        first_pass = categorize_keys(month1, cache, rules, client=client, use_llm=True, model=model)
+        first_pass = categorize_keys(
+            month1, cache, rules, client=client, use_llm=True, model=model,
+            classifier=timed, classifier_threshold=classifier_threshold,
+        )
         for key in month1:
             if first_pass[key].category != truth[key]:
                 record_user_correction(key, truth[key], cache, rules, save=False)
@@ -260,12 +287,46 @@ def run_config(
         offset = _account(result, offset)
 
     predictions = categorize_keys(
-        test_keys, cache, rules, client=client, use_llm=use_llm, model=model
+        test_keys, cache, rules, client=client, use_llm=use_llm, model=model,
+        classifier=timed, classifier_threshold=classifier_threshold,
     )
     result.transactions += sum(occurrences.values())
     _account(result, offset)
+    if timed is not None and not use_llm:
+        # No API in this config: its latency is the local forward pass, per merchant
+        result.latencies_ms.extend(timed.ms_per_key)
     _score(result, test_keys, truth, predictions)
     return result
+
+
+def threshold_sweep(
+    classifier: MerchantClassifier, test: pd.DataFrame, thresholds: tuple[float, ...] = (0.5, 0.7, 0.8, 0.9, 0.95)
+) -> list[tuple[float, int, float | None]]:
+    """For each confidence threshold: merchants the model would answer, and its accuracy on them."""
+    predictions = classifier.predict(list(test["merchant_key"]))
+    truth = list(test["category"])
+    rows = []
+    for threshold in thresholds:
+        answered = [(t, p) for t, (p, conf) in zip(truth, predictions) if conf >= threshold]
+        accuracy = sum(t == p for t, p in answered) / len(answered) if answered else None
+        rows.append((threshold, len(answered), accuracy))
+    return rows
+
+
+def train_eval_classifier(
+    train: pd.DataFrame, test: pd.DataFrame, extra: list[Path], epochs: int = 8, seed: int = SEED
+) -> tuple[MerchantClassifier, int]:
+    """Fine-tune on the train split plus extra labelled CSVs, never on a test merchant."""
+    frames = [train[["merchant_key", "category"]]]
+    for path in extra:
+        frames.append(load_labels(path)[["merchant_key", "category"]])
+    data = pd.concat(frames, ignore_index=True).drop_duplicates("merchant_key")
+    data = data[~data["merchant_key"].isin(set(test["merchant_key"]))]
+    classifier = MerchantClassifier.fit(
+        data["merchant_key"].tolist(), data["category"].tolist(), epochs=epochs, seed=seed,
+        progress=lambda e, n, loss: print(f"  fine-tuning epoch {e}/{n}  loss {loss:.4f}", flush=True),
+    )
+    return classifier, len(data)
 
 
 def per_category_metrics(predictions: list[tuple[str, str]]) -> pd.DataFrame:
@@ -323,6 +384,8 @@ def render_markdown(
     train_n: int,
     test_n: int,
     dataset: str = "labels.csv",
+    sweep: list[tuple[float, int, float | None]] | None = None,
+    classifier_note: str = "",
 ) -> str:
     """Render the results table (and confusion matrix) as markdown."""
     lines = [
@@ -342,8 +405,19 @@ def render_markdown(
             f"${r.cost_per_1000:.4f} | {latency} |"
         )
 
+    if classifier_note:
+        lines += ["", classifier_note]
+
     lines += _render_stage_table(results)
     lines += _render_category_table(results)
+    if sweep:
+        lines += ["", "**Classifier confidence threshold** (what the local model would answer on the test set, "
+                  "and how often it is right when it does)", "",
+                  "| Threshold | Answered locally | Accuracy on those |", "|---|---|---|"]
+        total = len(results[0].predictions) if results and results[0].predictions else 0
+        for threshold, answered, accuracy in sweep:
+            acc = f"{accuracy:.1%}" if accuracy is not None else "—"
+            lines.append(f"| {threshold:.2f} | {answered}/{total} | {acc} |")
 
     if matrix is not None and not matrix.empty:
         lines += ["", f"**Confusion matrix — {matrix.attrs.get('config', 'model')}** "
@@ -366,7 +440,7 @@ def _render_stage_table(results: list[ConfigResult]) -> list[str]:
     for r in results:
         if r.skipped or not r.stages:
             continue
-        for stage in ("cache", "rule", "llm", "fallback", "baseline"):
+        for stage in ("cache", "rule", "model", "llm", "fallback", "baseline"):
             hits = [ok for source, ok in r.stages if source == stage]
             if hits:
                 lines.append(f"| {r.name} | {stage} | {len(hits)} | {len(hits) / len(r.stages):.0%} | "
@@ -396,14 +470,16 @@ def _render_category_table(results: list[ConfigResult]) -> list[str]:
     return lines
 
 
-def update_readme(markdown: str, readme_path: Path = README_FILE) -> None:
-    """Write the report between the EVAL markers, adding the section if absent."""
-    block = f"{START_MARKER}\n{markdown}\n{END_MARKER}"
+def update_readme(
+    markdown: str, readme_path: Path = README_FILE, start: str = START_MARKER, end: str = END_MARKER
+) -> None:
+    """Write the report between the given markers, adding the section if absent."""
+    block = f"{start}\n{markdown}\n{end}"
     text = readme_path.read_text(encoding="utf-8") if readme_path.exists() else "# Finance App\n"
 
-    if START_MARKER in text and END_MARKER in text:
-        head = text.split(START_MARKER)[0]
-        tail = text.split(END_MARKER, 1)[1]
+    if start in text and end in text:
+        head = text.split(start)[0]
+        tail = text.split(end, 1)[1]
         text = f"{head}{block}{tail}"
     else:
         text = f"{text.rstrip()}\n\n## Categorization evaluation\n\n{block}\n"
@@ -436,6 +512,15 @@ def main(argv: list[str] | None = None) -> int:
         help="labels CSV to evaluate (default eval/labels.csv; eval/synthetic_labels.csv "
         "is a generated stand-in, see eval/make_synthetic.py)",
     )
+    parser.add_argument(
+        "--classifier", action="store_true",
+        help="also fine-tune and evaluate the local DistilBERT classifier (needs requirements-ml.txt)",
+    )
+    parser.add_argument(
+        "--extra-train", type=Path, nargs="*", default=[],
+        help="extra labelled CSVs for the classifier only (test merchants are removed from them)",
+    )
+    parser.add_argument("--epochs", type=int, default=8, help="classifier fine-tuning epochs")
     parser.add_argument("--no-readme", action="store_true", help="print the report without writing README.md")
     args = parser.parse_args(argv)
 
@@ -487,6 +572,31 @@ def main(argv: list[str] | None = None) -> int:
                        model=MODEL_CATEGORIZER, simulate_corrections=True, seed=args.seed)
         )
 
+    classifier = sweep = None
+    classifier_note = ""
+    if args.classifier:
+        if not ml_available():
+            print("Error: --classifier needs torch/transformers — pip install -r requirements-ml.txt",
+                  file=sys.stderr)
+            return 1
+        print("Fine-tuning the local classifier...", flush=True)
+        classifier, n_train = train_eval_classifier(train, test, args.extra_train, args.epochs, args.seed)
+        extra = ", ".join(f"`{p.name}`" for p in args.extra_train) or "none"
+        classifier_note = (
+            f"_Local classifier: `distilbert-base-multilingual-cased` fine-tuned on {n_train} merchants "
+            f"(the {len(train)} train merchants plus extra sets: {extra}; test merchants removed). "
+            f"It answers when confidence ≥ {CLASSIFIER_THRESHOLD:.2f}; the rest goes to Haiku. "
+            "In the DistilBERT-only row the latency is one local forward pass per merchant, not an API call._"
+        )
+        results.append(run_config("+ DistilBERT only (local, no API)", train, test, use_llm=False,
+                                  seed=args.seed, classifier=classifier))
+        if ai_available():
+            results.append(run_config("+ DistilBERT → Haiku", train, test, use_llm=True,
+                                      model=MODEL_CATEGORIZER, seed=args.seed, classifier=classifier))
+        else:
+            results.append(ConfigResult(name="+ DistilBERT → Haiku", skipped="no API key"))
+        sweep = threshold_sweep(classifier, test)
+
     matrix = None
     for result in results:
         if result.skipped is None and result.name.startswith("+ Haiku"):
@@ -496,11 +606,15 @@ def main(argv: list[str] | None = None) -> int:
         matrix = confusion_matrix(results[1].predictions)
         matrix.attrs["config"] = results[1].name
 
-    markdown = render_markdown(results, matrix, len(train), len(test), dataset=args.labels.name)
+    markdown = render_markdown(results, matrix, len(train), len(test), dataset=args.labels.name,
+                               sweep=sweep, classifier_note=classifier_note)
     print(markdown)
 
     if not args.no_readme:
-        update_readme(markdown)
+        if args.labels.name.startswith("synthetic"):
+            update_readme(markdown, start=SYNTH_START_MARKER, end=SYNTH_END_MARKER)
+        else:
+            update_readme(markdown)
         print(f"\nResults written to {README_FILE.name} between the EVAL markers.")
     return 0
 

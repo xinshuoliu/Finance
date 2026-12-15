@@ -355,3 +355,13 @@ def test_synthetic_set_is_valid_and_deterministic() -> None:
     assert first.equals(second)
     assert set(first["category"]) == set(CATEGORIES)
     assert first["merchant_key"].is_unique
+
+
+def test_local_synthetic_set_is_disjoint_and_covers_every_category():
+    from ai.config import CATEGORIES
+    from eval.make_synthetic import build, build_local
+
+    base, local = build(), build_local()
+    assert not set(base["merchant_key"]) & set(local["merchant_key"])
+    assert set(local["category"]) == set(CATEGORIES)
+    assert local["merchant_key"].is_unique
