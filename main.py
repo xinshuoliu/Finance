@@ -6,6 +6,7 @@ import plotly.express as px
 import streamlit as st
 
 from ai.cache import MerchantCache
+from ai.classifier import load_classifier
 from ai.categorize import Categorization, categorize_keys, record_user_correction
 from ai.config import CATEGORIES, CATEGORY_RULES_FILE, ai_available
 from ai.migrate import migrate_legacy
@@ -35,6 +36,12 @@ def get_ai_stores() -> tuple[RuleStore, MerchantCache]:
 
 
 rules_store, merchant_cache = get_ai_stores()
+
+
+@st.cache_resource
+def get_local_classifier():
+    """The fine-tuned DistilBERT, loaded once per server (opt-in: USE_LOCAL_CLASSIFIER=1)."""
+    return load_classifier() if os.getenv("USE_LOCAL_CLASSIFIER") == "1" else None
 
 if "budgets" not in st.session_state:
     st.session_state.budgets = {}
@@ -70,7 +77,10 @@ def apply_ai_categories(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["Merchant"] = df["Details"].map(normalize)
     use_llm = ai_available() and not st.session_state.get("ai_llm_down", False)
-    results = categorize_keys(df["Merchant"].tolist(), merchant_cache, rules_store, use_llm=use_llm)
+    results = categorize_keys(
+        df["Merchant"].tolist(), merchant_cache, rules_store, use_llm=use_llm,
+        classifier=get_local_classifier(),
+    )
 
     default = Categorization("Autre", 0.0, "fallback", True)
     df["Category"] = [results.get(k, default).category for k in df["Merchant"]]

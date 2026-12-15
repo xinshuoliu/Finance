@@ -1,9 +1,11 @@
-"""Cascading categorization: cache -> rules -> LLM (Claude Haiku).
+"""Cascading categorization: cache -> rules -> local model -> LLM (Claude Haiku).
 
 Tiers, cheapest first:
 1. Merchant cache — zero cost, deterministic (same key, same category);
 2. User/legacy rules — deterministic;
-3. Batched LLM calls (~30 merchants/request), for unknown merchants only.
+3. Optional local classifier (fine-tuned DistilBERT) — free, answers only when
+   its confidence clears a threshold;
+4. Batched LLM calls (~30 merchants/request), for what is still unknown.
 
 On API failure, unknown merchants get "Autre" with the needs-review flag and
 no cache write — they are retried later.
@@ -17,6 +19,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from ai.cache import MerchantCache
+from ai.classifier import CLASSIFIER_THRESHOLD, MerchantClassifier
 from ai.client import get_client
 from ai.config import (
     CATEGORIES,
@@ -35,7 +38,7 @@ class Categorization:
 
     category: str
     confidence: float
-    source: str  # "cache" | "rule" | "llm" | "fallback"
+    source: str  # "cache" | "rule" | "model" | "llm" | "fallback"
     needs_review: bool = False
 
 
@@ -160,8 +163,10 @@ def categorize_keys(
     client=None,
     use_llm: bool = True,
     model: str = MODEL_CATEGORIZER,
+    classifier: MerchantClassifier | None = None,
+    classifier_threshold: float = CLASSIFIER_THRESHOLD,
 ) -> dict[str, Categorization]:
-    """Categorize merchant keys through the cache -> rules -> LLM cascade.
+    """Categorize merchant keys through the cache -> rules -> classifier -> LLM cascade.
 
     LLM verdicts are written to the cache (flagged needs_review under the
     confidence threshold). API transport failures produce uncached
@@ -186,9 +191,24 @@ def categorize_keys(
             continue
         unknown.append(key)
 
+    model_count = 0
+    if classifier is not None and unknown:
+        # Confident local answers never reach the API; the rest fall through
+        still_unknown: list[str] = []
+        for key, (category, confidence) in zip(unknown, classifier.predict(unknown)):
+            if confidence >= classifier_threshold:
+                results[key] = Categorization(category, confidence, "model")
+                cache.set(key, category, confidence, "model")
+                model_count += 1
+            else:
+                still_unknown.append(key)
+        unknown = still_unknown
+        if model_count:
+            cache.save()
+
     llm_count = fallback_count = 0
-    if unknown:
-        if use_llm:
+    if unknown or model_count:
+        if use_llm and unknown:
             client = client if client is not None else get_client()
         else:
             client = None
@@ -222,6 +242,7 @@ def categorize_keys(
             total_keys=len(results),
             cache_hits=sum(1 for r in results.values() if r.source == "cache"),
             rule_hits=sum(1 for r in results.values() if r.source == "rule"),
+            model_categorized=model_count,
             llm_categorized=llm_count,
             fallback=fallback_count,
         )

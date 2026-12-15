@@ -7,3 +7,4 @@ recurring.json
 data/
 .pytest_cache/
 eval/labels.csv
+models/
