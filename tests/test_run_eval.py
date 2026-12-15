@@ -306,3 +306,52 @@ def test_update_readme_is_idempotent(tmp_path: Path) -> None:
     update_readme("results", readme_path=readme)
     assert readme.read_text(encoding="utf-8") == once
     assert once.count("<!-- EVAL_START -->") == 1
+
+
+# ---------- per-category metrics, baseline, stage table ----------
+
+
+def test_per_category_metrics_f1() -> None:
+    from eval.run_eval import per_category_metrics
+
+    pairs = [("Épicerie", "Épicerie"), ("Épicerie", "Achats"), ("Achats", "Achats"), ("Achats", "Achats")]
+    frame = per_category_metrics(pairs).set_index("category")
+
+    assert frame.loc["Épicerie", "recall"] == 0.5
+    assert frame.loc["Épicerie", "precision"] == 1.0
+    assert frame.loc["Achats", "precision"] == pytest.approx(2 / 3)
+    assert frame.loc["Achats", "f1"] == pytest.approx(0.8)
+    assert frame.attrs["macro_f1"] == pytest.approx((2 / 3 + 0.8) / 2)
+
+
+def test_majority_baseline_predicts_most_common_train_category() -> None:
+    from eval.run_eval import majority_baseline
+
+    train = make_labels([("A", "Achats", 1), ("B", "Achats", 1), ("C", "Santé", 1)])
+    test = make_labels([("D", "Achats", 2), ("E", "Santé", 1)])
+    result = majority_baseline(train, test)
+
+    assert result.correct == 1 and result.total == 2
+    assert result.transactions == 3
+
+
+def test_render_includes_stage_and_category_tables() -> None:
+    result = ConfigResult(name="Rules only", correct=1, total=2, transactions=2)
+    result.predictions = [("Achats", "Achats"), ("Santé", "Autre")]
+    result.stages = [("rule", True), ("fallback", False)]
+    markdown = render_markdown([result], None, 6, 2, dataset="x.csv")
+
+    assert "Per-stage breakdown" in markdown
+    assert "| Rules only | rule | 1 | 50% | 100.0% |" in markdown
+    assert "Macro-F1" in markdown
+    assert "`x.csv`" in markdown
+
+
+def test_synthetic_set_is_valid_and_deterministic() -> None:
+    from ai.config import CATEGORIES
+    from eval.make_synthetic import build
+
+    first, second = build(), build()
+    assert first.equals(second)
+    assert set(first["category"]) == set(CATEGORIES)
+    assert first["merchant_key"].is_unique

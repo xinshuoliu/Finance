@@ -156,6 +156,7 @@ class ConfigResult:
     latencies_ms: list[float] = field(default_factory=list)
     transactions: int = 0
     predictions: list[tuple[str, str]] = field(default_factory=list)  # (true, predicted)
+    stages: list[tuple[str, bool]] = field(default_factory=list)  # (source, was_correct)
     skipped: str | None = None  # reason, when the config could not run
 
     @property
@@ -207,6 +208,7 @@ def _score(
     for key in keys:
         predicted = predictions[key].category
         result.predictions.append((truth[key], predicted))
+        result.stages.append((predictions[key].source, predicted == truth[key]))
         result.total += 1
         if predicted == truth[key]:
             result.correct += 1
@@ -266,6 +268,40 @@ def run_config(
     return result
 
 
+def per_category_metrics(predictions: list[tuple[str, str]]) -> pd.DataFrame:
+    """Precision, recall, F1 and support per category, plus macro-F1 as last row."""
+    rows = []
+    for category in CATEGORIES:
+        tp = sum(1 for t, p in predictions if t == category and p == category)
+        fp = sum(1 for t, p in predictions if t != category and p == category)
+        fn = sum(1 for t, p in predictions if t == category and p != category)
+        support = tp + fn
+        if support == 0 and fp == 0:
+            continue
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / support if support else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        rows.append({"category": category, "precision": precision, "recall": recall,
+                     "f1": f1, "support": support})
+    frame = pd.DataFrame(rows, columns=["category", "precision", "recall", "f1", "support"])
+    if not frame.empty:
+        frame.attrs["macro_f1"] = float(frame.loc[frame["support"] > 0, "f1"].mean())
+    return frame
+
+
+def majority_baseline(train: pd.DataFrame, test: pd.DataFrame) -> ConfigResult:
+    """Always predict the most frequent training category (the floor to beat)."""
+    result = ConfigResult(name="Majority class (floor)")
+    majority = train["category"].mode().iloc[0]
+    for row in test.itertuples():
+        result.predictions.append((row.category, majority))
+        result.stages.append(("baseline", row.category == majority))
+        result.total += 1
+        result.correct += int(row.category == majority)
+        result.transactions += int(row.occurrences)
+    return result
+
+
 def confusion_matrix(predictions: list[tuple[str, str]]) -> pd.DataFrame:
     """Rows = true category, columns = predicted category."""
     labels = [c for c in CATEGORIES if any(c in pair for pair in predictions)]
@@ -282,12 +318,16 @@ def confusion_matrix(predictions: list[tuple[str, str]]) -> pd.DataFrame:
 
 
 def render_markdown(
-    results: list[ConfigResult], matrix: pd.DataFrame | None, train_n: int, test_n: int
+    results: list[ConfigResult],
+    matrix: pd.DataFrame | None,
+    train_n: int,
+    test_n: int,
+    dataset: str = "labels.csv",
 ) -> str:
     """Render the results table (and confusion matrix) as markdown."""
     lines = [
-        f"_Seeded {train_n}/{test_n} train/test split (seed {SEED}), measured on the "
-        "held-out set. Regenerate with `python -m eval.run_eval`._",
+        f"_Dataset: `{dataset}`. Seeded {train_n}/{test_n} train/test split (seed {SEED}), "
+        "measured on the held-out set. Regenerate with `python -m eval.run_eval`._",
         "",
         "| Config | Accuracy | API calls / 1000 txns | Cost / 1000 txns | p50 latency |",
         "|---|---|---|---|---|",
@@ -302,6 +342,9 @@ def render_markdown(
             f"${r.cost_per_1000:.4f} | {latency} |"
         )
 
+    lines += _render_stage_table(results)
+    lines += _render_category_table(results)
+
     if matrix is not None and not matrix.empty:
         lines += ["", f"**Confusion matrix — {matrix.attrs.get('config', 'model')}** "
                   "(rows = true, columns = predicted)", ""]
@@ -313,6 +356,44 @@ def render_markdown(
             lines.append(f"| **{label}** | {cells} |")
 
     return "\n".join(lines)
+
+
+def _render_stage_table(results: list[ConfigResult]) -> list[str]:
+    """Per-stage breakdown: how many merchants each cascade stage resolved, and how well."""
+    lines = ["", "**Per-stage breakdown** (share of test merchants resolved by each stage, and that "
+             "stage's own accuracy)", "", "| Config | Stage | Merchants | Share | Stage accuracy |",
+             "|---|---|---|---|---|"]
+    for r in results:
+        if r.skipped or not r.stages:
+            continue
+        for stage in ("cache", "rule", "llm", "fallback", "baseline"):
+            hits = [ok for source, ok in r.stages if source == stage]
+            if hits:
+                lines.append(f"| {r.name} | {stage} | {len(hits)} | {len(hits) / len(r.stages):.0%} | "
+                             f"{sum(hits) / len(hits):.1%} |")
+    return lines
+
+
+def _render_category_table(results: list[ConfigResult]) -> list[str]:
+    """Per-category F1 for each configuration that ran."""
+    ran = [r for r in results if not r.skipped and r.predictions]
+    if not ran:
+        return []
+    metrics = {r.name: per_category_metrics(r.predictions) for r in ran}
+    lines = ["", "**Per-category F1** (support = merchants of that category in the test set)", "",
+             "| Category | Support | " + " | ".join(r.name for r in ran) + " |",
+             "|---|---|" + "---|" * len(ran)]
+    first = metrics[ran[0].name]
+    for row in first.itertuples():
+        cells = []
+        for r in ran:
+            m = metrics[r.name]
+            match = m.loc[m["category"] == row.category, "f1"]
+            cells.append(f"{match.iloc[0]:.2f}" if len(match) else "—")
+        lines.append(f"| {row.category} | {row.support} | " + " | ".join(cells) + " |")
+    lines.append("| **Macro-F1** | | " + " | ".join(
+        f"**{metrics[r.name].attrs.get('macro_f1', 0.0):.2f}**" for r in ran) + " |")
+    return lines
 
 
 def update_readme(markdown: str, readme_path: Path = README_FILE) -> None:
@@ -348,6 +429,13 @@ def main(argv: list[str] | None = None) -> int:
         help="build eval/labels.csv from bank CSV exports, then exit",
     )
     parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument(
+        "--labels",
+        type=Path,
+        default=LABELS_FILE,
+        help="labels CSV to evaluate (default eval/labels.csv; eval/synthetic_labels.csv "
+        "is a generated stand-in, see eval/make_synthetic.py)",
+    )
     parser.add_argument("--no-readme", action="store_true", help="print the report without writing README.md")
     args = parser.parse_args(argv)
 
@@ -360,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        labels = load_labels()
+        labels = load_labels(args.labels)
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -376,7 +464,10 @@ def main(argv: list[str] | None = None) -> int:
     train, test = split_labels(labels, seed=args.seed)
     print(f"{len(labels)} labelled merchants — {len(train)} train / {len(test)} test\n")
 
-    results = [run_config("Rules only", train, test, use_llm=False, seed=args.seed)]
+    results = [
+        majority_baseline(train, test),
+        run_config("Rules only", train, test, use_llm=False, seed=args.seed),
+    ]
 
     if not ai_available():
         for name in (f"+ Haiku ({MODEL_CATEGORIZER})", f"+ Sonnet ({MODEL_NARRATIVE})",
@@ -402,10 +493,10 @@ def main(argv: list[str] | None = None) -> int:
             matrix = confusion_matrix(result.predictions)
             matrix.attrs["config"] = result.name
     if matrix is None:
-        matrix = confusion_matrix(results[0].predictions)
-        matrix.attrs["config"] = results[0].name
+        matrix = confusion_matrix(results[1].predictions)
+        matrix.attrs["config"] = results[1].name
 
-    markdown = render_markdown(results, matrix, len(train), len(test))
+    markdown = render_markdown(results, matrix, len(train), len(test), dataset=args.labels.name)
     print(markdown)
 
     if not args.no_readme:
